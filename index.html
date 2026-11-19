@@ -63,6 +63,8 @@ input { font: inherit; }
 .chlist li { display: flex; align-items: center; gap: 10px; padding: 13px 4px; border-bottom: 1px solid var(--line); }
 .chlist li .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chlist li.done .t { color: var(--muted); }
+.chlist li.na { opacity: .35; }
+.offline-note { background: var(--surface); border-radius: 12px; padding: 10px 14px; margin-bottom: 14px; font-size: 14px; color: var(--muted); }
 .chlist li.cur .t { color: var(--accent); font-weight: 600; }
 .chlist li .d { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .chlist li .c { width: 8px; height: 8px; border-radius: 4px; flex: none; }
@@ -204,20 +206,31 @@ const CACHE = 'ab-data-v1';
 let bookRepos = store.get('ab.bookRepos', {});
 const repoFor = path => { const m = /^books\/([^/]+)\//.exec(path); return (m && bookRepos[m[1]]) || cfg.repo; };
 const keyFor = path => new Request(`https://cache.local/${repoFor(path)}/${path}`);
+// 离线优先：有缓存就直接用；联网请求最多等几秒（飞机上那种"连上 Wi-Fi 却上不了网"会一直卡住），超时就用缓存
+const NET_TIMEOUT = 8000;
+const offline = () => navigator.onLine === false;
+async function fetchWithTimeout(url, opts, ms) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, Object.assign({}, opts, { signal: ctl.signal })); }
+  finally { clearTimeout(timer); }   // 拿到响应头就停止计时，不会打断后面的下载
+}
 async function getFile(path, { fresh = false } = {}) {
   const cache = 'caches' in self ? await caches.open(CACHE) : null;
-  if (cache && !fresh) { const hit = await cache.match(keyFor(path)); if (hit) return hit; }
+  const cached = cache ? await cache.match(keyFor(path)) : null;
+  if (cached && (!fresh || offline())) return cached;
+  if (offline()) throw new Error('现在没有网络，这部分内容还没下载到手机上');
   let res;
   try {
-    if (LOCAL) res = await fetch(`../${path}`, { cache: 'no-store' });
-    else res = await fetch(`https://api.github.com/repos/${repoFor(path)}/contents/${path}?ref=${encodeURIComponent(cfg.branch)}`,
-      { headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' });
+    if (LOCAL) res = await fetchWithTimeout(`../${path}`, { cache: 'no-store' }, NET_TIMEOUT);
+    else res = await fetchWithTimeout(`https://api.github.com/repos/${repoFor(path)}/contents/${path}?ref=${encodeURIComponent(cfg.branch)}`,
+      { headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' }, NET_TIMEOUT);
   } catch (e) {
-    if (cache) { const hit = await cache.match(keyFor(path)); if (hit) return hit; }
-    throw new Error('网络连接失败');
+    if (cached) return cached;
+    throw new Error('网络连不上，这部分内容还没下载到手机上');
   }
   if (!res.ok) {
-    if (cache) { const hit = await cache.match(keyFor(path)); if (hit) return hit; }
+    if (cached) return cached;
     throw new Error(res.status === 401 ? '令牌无效或已过期' : res.status === 404 ? `找不到文件（令牌可能还没有 ${repoFor(path).split('/')[1]} 仓库的读取权限）` : `读取失败（${res.status}）`);
   }
   if (cache) await cache.put(keyFor(path), res.clone()).catch(() => {});
@@ -262,30 +275,39 @@ $('#saveCfg').onclick = async () => {
 $('#toSetup').onclick = () => openSetup();
 
 /* ---------- 书架 ---------- */
+function renderShelf(list) {
+  const box = $('#books');
+  bookRepos = Object.fromEntries(list.filter(b => b.repo).map(b => [b.id, b.repo])); store.set('ab.bookRepos', bookRepos);
+  box.innerHTML = '';
+  const COVERS = [['#7a3b23', '#b5532f'], ['#2f4f3a', '#5b8a5f'], ['#3b3a6b', '#6a68a8'], ['#5a3d1e', '#a07636'], ['#6b2e4a', '#a85a7e']];
+  list.forEach((b, i) => {
+    const p = progress[b.id];
+    const el = document.createElement('div'); el.className = 'card book';
+    el.innerHTML = `<div class="cover"></div><div class="meta"><div class="title"></div><div class="muted"></div><div class="bar"><i></i></div></div>`;
+    const cover = el.querySelector('.cover');
+    cover.textContent = b.title.split('（')[0];
+    const [c1, c2] = COVERS[i % COVERS.length];
+    cover.style.background = `linear-gradient(160deg, ${c1}, ${c2})`;
+    el.querySelector('.title').textContent = b.title;
+    el.querySelector('.muted').textContent = p ? `听到第 ${p.n} 章 · 共 ${b.total} 章` : `共 ${b.total} 章 · 还没开始`;
+    el.querySelector('.bar i').style.width = `${p ? Math.round(p.n / b.total * 100) : 0}%`;
+    el.onclick = () => openBook(b.id).catch(() => {});
+    box.appendChild(el);
+  });
+  if (!list.length) box.innerHTML = '<p class="muted">书架是空的。</p>';
+  if (offline()) box.insertAdjacentHTML('afterbegin', '<div class="offline-note">现在没有网络，只能听已经下载到手机上的章节（章节列表里带小圆点的）。</div>');
+}
 async function openLibrary() {
   show('library');
   const box = $('#books');
+  // 先用手机里存的书架秒开，再在后台联网看看有没有新书
+  let shown = '';
+  try { const list = await getJSON('books/index.json'); renderShelf(list); shown = JSON.stringify(list); } catch {}
   try {
     const list = await getJSON('books/index.json', { fresh: true });
-    bookRepos = Object.fromEntries(list.filter(b => b.repo).map(b => [b.id, b.repo])); store.set('ab.bookRepos', bookRepos);
-    box.innerHTML = '';
-    for (const b of list) {
-      const p = progress[b.id];
-      const el = document.createElement('div'); el.className = 'card book';
-      el.innerHTML = `<div class="cover"></div><div class="meta"><div class="title"></div><div class="muted"></div><div class="bar"><i></i></div></div>`;
-      const cover = el.querySelector('.cover');
-      cover.textContent = b.title.split('（')[0];
-      const COVERS = [['#7a3b23', '#b5532f'], ['#2f4f3a', '#5b8a5f'], ['#3b3a6b', '#6a68a8'], ['#5a3d1e', '#a07636'], ['#6b2e4a', '#a85a7e']];
-      const [c1, c2] = COVERS[list.indexOf(b) % COVERS.length];
-      cover.style.background = `linear-gradient(160deg, ${c1}, ${c2})`;
-      el.querySelector('.title').textContent = b.title;
-      el.querySelector('.muted').textContent = p ? `听到第 ${p.n} 章 · 共 ${b.total} 章` : `共 ${b.total} 章 · 还没开始`;
-      el.querySelector('.bar i').style.width = `${p ? Math.round(p.n / b.total * 100) : 0}%`;
-      el.onclick = () => openBook(b.id).catch(() => {});
-      box.appendChild(el);
-    }
-    if (!list.length) box.innerHTML = '<p class="muted">书架是空的。</p>';
+    if (JSON.stringify(list) !== shown && $('#library').classList.contains('on')) renderShelf(list);
   } catch (e) {
+    if (shown) return;
     if (!LOCAL && !cfg.token) return openSetup();
     box.innerHTML = `<p class="muted">加载失败：${e.message}</p><button class="ghost" onclick="openLibrary()">重试</button>`;
   }
@@ -317,9 +339,9 @@ async function openBook(id) {
     li.innerHTML = '<span class="c"></span><span class="t"></span><span class="d"></span>';
     li.querySelector('.t').textContent = c.title;
     li.querySelector('.d').textContent = fmt(c.dur);
-    li.onclick = () => openReader(c.n, p && p.n === c.n ? p.t : 0, true);
+    li.onclick = () => { if (offline() && li.dataset.cached !== '1') return toast('现在没有网络，这一章还没下载'); openReader(c.n, p && p.n === c.n ? p.t : 0, true); };
     ul.appendChild(li);
-    isCached(mp3Path(id, c.n)).then(y => y && li.querySelector('.c').classList.add('yes'));
+    isCached(mp3Path(id, c.n)).then(y => { li.dataset.cached = y ? '1' : ''; if (y) li.querySelector('.c').classList.add('yes'); else if (offline()) li.classList.add('na'); });
   }
   const cur = ul.querySelector('.cur'); if (cur) cur.scrollIntoView({ block: 'center' });
 }
