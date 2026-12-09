@@ -76,6 +76,9 @@ input { font: inherit; }
   font-size: var(--font); line-height: 1.9; letter-spacing: .02em; }
 #text p { margin: 0 0 .7em; text-indent: 2em; }
 #text p.sub { text-indent: 0; font-weight: 700; font-size: .85em; color: var(--accent); letter-spacing: .2em; margin: 1.4em 0 .5em; }
+#text p.jing { text-indent: 0; font-weight: 700; margin-top: 1.1em; }
+#text p.cm { text-indent: 0; color: var(--muted); font-size: .9em; }
+#text p.bh { text-indent: 0; }
 #text p.h { text-indent: 0; font-weight: 700; font-size: 1.2em; margin: .4em 0 1em; }
 #text span { border-radius: 4px; transition: background .2s; }
 #text span.now { background: var(--hl); color: var(--hl-text); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
@@ -426,8 +429,14 @@ function renderText(ch) {
       const s = document.createElement('span'); s.textContent = part; s.dataset.i = i; p.appendChild(s); state.spans[i].push(s);
     });
   });
-  const SUBS = ['原文', '白话翻译', '讲解', '导读', '译文'];
+  const SUBS = ['原文', '白话翻译', '讲解', '导读', '译文', '王弼注', '注释'];
   [...box.querySelectorAll('p')].forEach(el => { if (!el.textContent) el.remove(); else if (SUBS.includes(el.textContent.trim())) el.classList.add('sub'); });
+  // 注疏类的书：经文加粗，注用浅色，白话正常
+  [...box.querySelectorAll('p')].forEach(el => {
+    const t = el.textContent;
+    if (/^王弼注：/.test(t)) { el.classList.add('cm'); const prev = el.previousElementSibling; if (prev && !prev.classList.contains('cm') && !prev.classList.contains('bh') && !prev.classList.contains('sub')) prev.classList.add('jing'); }
+    else if (/^白话：/.test(t)) el.classList.add('bh');
+  });
   state.segs = ch.segs.map(s => s[0] / 1000); state.cur = -1;
 }
 function useChapter(d, t, play) {
