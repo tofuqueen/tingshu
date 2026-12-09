@@ -208,7 +208,23 @@ const CACHE = 'ab-data-v1';
 // 每本书可以放在不同的仓库里：books/index.json 里写 "repo"，没写的就在主仓库
 let bookRepos = store.get('ab.bookRepos', {});
 const repoFor = path => { const m = /^books\/([^/]+)\//.exec(path); return (m && bookRepos[m[1]]) || cfg.repo; };
-const keyFor = path => new Request(`https://cache.local/${repoFor(path)}/${path}`);
+// 每一章带版本号（book.json 里的 v）：服务器上的内容更新后，旧缓存自动失效
+let bookVers = store.get('ab.bookVers', {});
+function setVers(book) {
+  bookVers[book.id] = Object.fromEntries(book.chapters.filter(c => c.v).map(c => [c.n, c.v]));
+  store.set('ab.bookVers', bookVers);
+}
+const verFor = path => { const m = /^books\/([^/]+)\/(?:ch|audio)\/(\d+)\./.exec(path); return m ? ((bookVers[m[1]] || {})[+m[2]] || '') : ''; };
+const keyFor = path => new Request(`https://cache.local/${repoFor(path)}/${path}${verFor(path) ? '?v=' + verFor(path) : ''}`);
+async function purgeStale(book) {   // 删掉这本书里已经过期的旧版本缓存，腾出空间
+  if (!('caches' in self)) return;
+  const cache = await caches.open(CACHE);
+  for (const req of await cache.keys()) {
+    const u = new URL(req.url), path = u.pathname.split('/').slice(3).join('/');
+    if (!path.startsWith(`books/${book.id}/`) || !/\/(ch|audio)\//.test(path)) continue;
+    if ((u.searchParams.get('v') || '') !== verFor(path)) await cache.delete(req);
+  }
+}
 // 离线优先：有缓存就直接用；联网请求最多等几秒（飞机上那种"连上 Wi-Fi 却上不了网"会一直卡住），超时就用缓存
 const NET_TIMEOUT = 8000;
 const offline = () => navigator.onLine === false;
@@ -218,16 +234,16 @@ async function fetchWithTimeout(url, opts, ms) {
   try { return await fetch(url, Object.assign({}, opts, { signal: ctl.signal })); }
   finally { clearTimeout(timer); }   // 拿到响应头就停止计时，不会打断后面的下载
 }
-async function getFile(path, { fresh = false } = {}) {
+async function getFile(path, { fresh = false, timeout = NET_TIMEOUT } = {}) {
   const cache = 'caches' in self ? await caches.open(CACHE) : null;
   const cached = cache ? await cache.match(keyFor(path)) : null;
   if (cached && (!fresh || offline())) return cached;
   if (offline()) throw new Error('现在没有网络，这部分内容还没下载到手机上');
   let res;
   try {
-    if (LOCAL) res = await fetchWithTimeout(`../${path}`, { cache: 'no-store' }, NET_TIMEOUT);
+    if (LOCAL) res = await fetchWithTimeout(`../${path}`, { cache: 'no-store' }, timeout);
     else res = await fetchWithTimeout(`https://api.github.com/repos/${repoFor(path)}/contents/${path}?ref=${encodeURIComponent(cfg.branch)}`,
-      { headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' }, NET_TIMEOUT);
+      { headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' }, timeout);
   } catch (e) {
     if (cached) return cached;
     throw new Error('网络连不上，这部分内容还没下载到手机上');
@@ -319,9 +335,20 @@ async function openLibrary() {
 /* ---------- 章节列表 ---------- */
 async function loadBook(id) {
   if (state.book && state.book.id === id) return state.book;
-  const book = await getJSON(`books/${id}/book.json`);
-  getJSON(`books/${id}/book.json`, { fresh: true }).then(b => { if (state.book && state.book.id === id) state.book = b; }).catch(() => {});
-  state.book = book; return book;
+  // 有网时取最新的目录（含每章版本号）；没网或网络卡住时用手机里存的
+  // 有网时取最新的目录（含每章版本号），最多等 2.5 秒；网络卡住就先用手机里存的，后台继续取
+  const path = `books/${id}/book.json`;
+  let book;
+  try { book = await getJSON(path, { fresh: true, timeout: 2500 }); }
+  catch { book = await getJSON(path, { fresh: true }); }
+  setVers(book);
+  state.book = book;
+  purgeStale(book).catch(() => {});
+  getJSON(path, { fresh: true }).then(b => {
+    if (JSON.stringify(b) === JSON.stringify(book)) return;
+    setVers(b); if (state.book && state.book.id === id) state.book = b;
+  }).catch(() => {});
+  return book;
 }
 async function openBook(id) {
   show('chapters');
