@@ -131,6 +131,8 @@ input { font: inherit; }
       </details>
       <button class="primary" id="saveCfg" style="width:100%">保存并连接</button>
       <p class="muted" id="setupMsg"></p>
+      <button class="ghost" id="resetCache" style="width:100%;margin-top:8px">清除缓存并刷新到最新版</button>
+      <p class="muted" style="font-size:12px">只清除 App 程序和已缓存的章节，令牌和听书进度会保留。下载过的离线章节需要重新下载。</p>
     </div>
   </div>
 </section>
@@ -141,6 +143,7 @@ input { font: inherit; }
     <button class="icon-btn" id="toSetup" aria-label="设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
   <div class="wrap" id="books"><div class="loading">加载中…</div></div>
+  <p class="muted" id="appVer" style="text-align:center;font-size:12px;padding-bottom:24px"></p>
 </section>
 
 <!-- 章节 -->
@@ -195,6 +198,7 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
+const APP_VERSION = '2026-12-12';
 const params = new URLSearchParams(location.search);
 const LOCAL = params.has('local');                  // 本地测试：直接从同一服务器读 ../books/
 let cfg = Object.assign({ repo: 'tofuqueen/audio-book', branch: 'main', token: '' }, store.get('ab.cfg', {}));
@@ -292,6 +296,12 @@ $('#saveCfg').onclick = async () => {
   catch (e) { $('#setupMsg').textContent = '连接失败：' + e.message; }
 };
 $('#toSetup').onclick = () => openSetup();
+$('#resetCache').onclick = async () => {
+  if (!confirm('清除缓存并刷新到最新版？已下载的离线章节需要重新下载。')) return;
+  try { for (const k of await caches.keys()) await caches.delete(k); } catch {}
+  try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch {}
+  location.reload();
+};
 
 /* ---------- 书架 ---------- */
 function renderShelf(list) {
@@ -612,7 +622,13 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 /* ---------- 启动 ---------- */
 applyPrefs();
-if ('serviceWorker' in navigator && !LOCAL) navigator.serviceWorker.register('sw.js').catch(() => {});
+$('#appVer').textContent = `程序版本 ${APP_VERSION}`;
+if ('serviceWorker' in navigator && !LOCAL) {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
+  let reloaded = false;   // 新版程序装好后自动刷新一次
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded) { reloaded = true; saveProgress(); location.reload(); } });
+}
 (async () => {
   if (!LOCAL && !cfg.token) return openSetup();
   // 打开 App 直接回到上次听的书
